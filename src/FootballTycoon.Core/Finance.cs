@@ -12,6 +12,9 @@ public static class Finance
 
     public static long EligibleRevenue(World world, ClubId id)
     {
+#if ENDURANCE
+        using var timing = DiagnosticTimings.Measure("eligible-revenue");
+#endif
         var club = world.Clubs.Single(c => c.Id == id);
         if (world.Week < Seasons.Weeks) return EligibleRevenue(club);
         var account = WorldFactory.Account(id);
@@ -41,9 +44,13 @@ public static class Finance
         world.Journal.Add(new(world.Journal.Count + 1, world.Week, account, amount, kind, reference));
     }
 
-    public static Forecast Forecast(World world, ClubId id, long upfront = 0, long extraWeekly = 0, int extraStarts = 0,
-        bool hospitality = false)
+    // Pure cash path for internal affordability checks. Owner quotes still use the fingerprinted Forecast below.
+    public static CashProjection ProjectCash(World world, ClubId id, long upfront = 0, long extraWeekly = 0, int extraStarts = 0,
+        bool hospitality = false, int extraEnds = int.MaxValue)
     {
+#if ENDURANCE
+        using var timing = DiagnosticTimings.Measure("cash-projection");
+#endif
         var club = world.Clubs.Single(c => c.Id == id);
         var baseCash = checked(club.Cash - upfront);
         var downsideCash = baseCash;
@@ -53,7 +60,7 @@ public static class Finance
         {
             var known = world.Obligations.Where(o => o.ClubId == id && o.StartWeek <= week && o.EndWeek >= week).Sum(o => o.WeeklyAmount);
             if (week == world.Week + 1) known -= world.Arrears.Where(a => a.ClubId == id).Sum(a => a.Amount);
-            if (week >= extraStarts) known = checked(known - extraWeekly);
+            if (week >= extraStarts && week <= extraEnds) known = checked(known - extraWeekly);
             var home = world.Fixtures.Any(f => f.Week == week && f.Home == id);
             // Beyond the authored season, no unsigned broadcast/sponsor or invented fixtures finance commitments.
             var earned = Pyramid.TradingBudget(club, club.HistoricalCommercial) / 52;
@@ -68,9 +75,24 @@ public static class Finance
         var array = points.ToImmutable();
         var low = array.MinBy(p => p.BaseCash)!;
         var down = array.MinBy(p => p.DownsideCash)!;
+        return new(world.Week, 52, array, low.BaseCash, low.Week, down.DownsideCash, down.Week);
+    }
+
+    public static Forecast Forecast(World world, ClubId id, long upfront = 0, long extraWeekly = 0, int extraStarts = 0,
+        bool hospitality = false, int extraEnds = int.MaxValue)
+    {
+#if ENDURANCE
+        using var timing = DiagnosticTimings.Measure("forecast-total");
+#endif
+        var projection = ProjectCash(world, id, upfront, extraWeekly, extraStarts, hospitality, extraEnds);
+#if ENDURANCE
+        using var identityTiming = DiagnosticTimings.Measure("forecast-identity");
+#endif
         var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"{Convert.ToHexString(SHA256.HashData(WorldCodec.Encode(world)))}:{id.Value}:{upfront}:{extraWeekly}:{extraStarts}:{hospitality}")));
-        return new(identity, world.Week, 52, array, low.BaseCash, low.Week, down.DownsideCash, down.Week,
+            $"{Convert.ToHexString(SHA256.HashData(WorldCodec.Encode(world)))}:{id.Value}:{upfront}:{extraWeekly}:{extraStarts}:{hospitality}"
+            + (extraEnds == int.MaxValue ? "" : $":ends/{extraEnds}"))));
+        return new(identity, projection.CreatedWeek, projection.HorizonWeeks, projection.Points, projection.LowestBase,
+            projection.LowestBaseWeek, projection.LowestDownside, projection.LowestDownsideWeek,
             "Signed payment schedule in both cases. Future commercial and scheduled home-match receipts are estimates; downside receives 72% of base. No speculative sales, cup prizes, unsigned sponsorship or borrowing. Dates beyond the current season are illustrative; unsigned renewals and unscheduled next-season fixtures are excluded.");
     }
 }
@@ -88,13 +110,13 @@ public static class Proposals
         var title = ""; var executive = "CEO · Mara Ellis"; var uncertainty = "";
         if (revision != world.Revision) reasons.Add("The world changed. Refresh the proposal.");
         if (!Enum.IsDefined(command.Allocation)) reasons.Add("Unknown allocation.");
-        if (command.Amount != 0 && command.Allocation != Allocation.InjectCapital) reasons.Add("This quote does not accept a custom amount.");
+        if (command.Amount != 0 && command.Allocation is not (Allocation.InjectCapital or Allocation.Counteroffer)) reasons.Add("This quote does not accept a custom amount.");
         if (!command.ContractOverrides.IsEmpty && command.Allocation != Allocation.StartNextSeason) reasons.Add("This quote does not accept contract choices.");
         if (command.DeclineAcademy && command.Allocation != Allocation.StartNextSeason) reasons.Add("Academy choices belong to the annual renewal review.");
         if (world.Status is CareerStatus.LostControl or CareerStatus.PrototypeComplete) reasons.Add("This career checkpoint is complete.");
-        if (world.Status == CareerStatus.Acquisition && command.Allocation != Allocation.Acquire) reasons.Add("Acquire the club first.");
+        if (world.Status == CareerStatus.Acquisition && command.Allocation is not (Allocation.Acquire or Allocation.Counteroffer)) reasons.Add("Acquire the club first.");
         if (world.Status == CareerStatus.SeasonReview && command.Allocation is not (Allocation.StartNextSeason or Allocation.InjectCapital)) reasons.Add("Review and renew the next season before choosing its capital plan.");
-        if (world.Status != CareerStatus.Acquisition && command.Allocation == Allocation.Acquire) reasons.Add("Only one acquisition is allowed.");
+        if (world.Status != CareerStatus.Acquisition && command.Allocation is (Allocation.Acquire or Allocation.Counteroffer)) reasons.Add("Acquisition decisions are only available before taking control.");
         if (world.Status == CareerStatus.Administration && command.Allocation != Allocation.InjectCapital) reasons.Add("Administration restricts new spending. Fund outstanding payroll first.");
         if (Seasons.IsCapitalPlan(command.Allocation) && world.AllocationChosen)
             reasons.Add("This season's capital plan is already committed.");
@@ -108,9 +130,16 @@ public static class Proposals
         switch (command.Allocation)
         {
             case Allocation.Acquire:
-                title = $"Acquire {club.Name}"; total = b.PurchasePrice;
+                title = $"Acquire {club.Name}"; total = Acquisition.Price(world);
                 if (world.OwnerCash < total) reasons.Add("Insufficient personal funds.");
-                uncertainty = "Purchase pays the seller. Club cash is unchanged. This prototype has one acquisition at the asking price and no opening debt.";
+                uncertainty = "Purchase pays the seller at the displayed equity price. Club cash is unchanged. No opening debt. Any subsequent club funding is a separate, explicit owner injection.";
+                break;
+            case Allocation.Counteroffer:
+                title = $"Offer {Money.Format(command.Amount)} to the seller"; review = world.Week;
+                if (world.AcquisitionOffer is not null) reasons.Add("Your one counteroffer has already received a response.");
+                if (command.Amount <= 0 || command.Amount >= b.PurchasePrice) reasons.Add("Offer a positive amount below the asking price.");
+                if (command.Amount > world.OwnerCash) reasons.Add("The offer exceeds your personal funds.");
+                uncertainty = "Send your one lower offer and receive the seller's response immediately. Acceptance is uncertain. No cash moves and no ownership transfers: an accepted price still needs a separate purchase confirmation. If rejected, you can still buy at the original asking price. The response is saved; reopening it does not create another attempt.";
                 break;
             case Allocation.PreserveReserve:
                 title = "Protect the cash reserve";
@@ -145,10 +174,19 @@ public static class Proposals
                 review = world.Week + 1;
                 if (command.Allocation == Allocation.Recruitment && world.Week > Seasons.StartWeek(world) + 2) reasons.Add("This season's opening recruitment window has closed.");
                 if (recruitment is null) reasons.Add("No suitable surplus forward is available for this recommendation.");
-                if (world.Negotiations.Count > 0) reasons.Add("Let the current negotiation finish before authorizing another.");
+                if (world.Negotiations.Count > 0 || world.FreeAgentBids.Count > 0) reasons.Add("Let the current negotiation finish before authorizing another.");
                 if (checked(Finance.AnnualWages(club) + weekly * 52) > Money.Scale(Finance.EligibleRevenue(world, club.Id), b.WageLimit))
                     reasons.Add("The proposed wages exceed 75% of eligible recurring revenue.");
                 uncertainty = "Approval sets a maximum fee and wage mandate; no cash is deducted now. Jonas negotiates next week. The seller may refuse and affordability is checked again. The ceiling forecast reserves the full potential commitment. A signing adds competition for places; the manager selects the team. No resale proceeds are assumed and future development is uncertain.";
+                break;
+            case Allocation.FreeAgentRecruitment:
+                title = "Approach the recommended free agent"; executive = "Sporting director · Jonas Reed";
+                recruitment = FreeAgents.Recommend(world);
+                if (recruitment is null) reasons.Add("No eligible free agent is recommended within the current window, squad and wage limits. Outside a window, missing roles or a squad below sixteen can qualify; depth candidates must fit the working role mix.");
+                weekly = recruitment?.WeeklyWage ?? 0;
+                total = checked(weekly * ((recruitment?.ContractEndWeek ?? world.Week + 1) - world.Week - 1));
+                review = world.Week + 1;
+                uncertainty = "No transfer fee or payment on approval. The player may decline next week; squad space, reserve and wages are checked again. If signed, wages start the following week on the displayed contract. Deals end at an annual renewal review: the current season for ages 30+, the second season for ages 25–29, and the third for younger players. The first season is partial. A failed approach creates no new obligation. The director waits four weeks before approaching the same player again. A cover recommendation may add depth without improving your starters. Selection and future development remain uncertain.";
                 break;
             case Allocation.MidseasonWait:
                 title = "Keep the squad for the run-in";
@@ -166,11 +204,11 @@ public static class Proposals
                     review = world.Week + 4;
                     total = checked(terms.RenewedCommitment + terms.AnnualOperations + terms.AcademyAnnualWages * Academy.ContractYears);
                     var overrides = command.ContractOverrides;
-                    if (overrides.Distinct().Count() != overrides.Length || overrides.Any(id => terms.Contracts.All(c => c.PlayerId != id)))
-                        reasons.Add("Contract choices must name expiring players at your club, once each.");
+                    if (overrides.Distinct().Count() != overrides.Length || overrides.Any(id => terms.Contracts.All(c => c.PlayerId != id || c.Recommended == ContractAction.Retire)))
+                        reasons.Add("Contract choices must name expiring players at your club, once each. Announced retirements cannot be reversed.");
                     reasons.AddRange(Contracts.Blocking(club, new(terms.Contracts, terms.RaisesHeld, terms.AnnualWagesBefore, terms.AnnualWagesAfter, terms.WageLimit)));
                 }
-                uncertainty = "No upfront payment. Annual broadcast and sponsorship renew at the published next-tier rates. Jonas Reed recommends renewing or releasing each expiring player contract; your choices set the new wages and lengths from next week. Released players leave on free transfers. Any academy intake shown below joins on three-year contracts, with wages from next week; you can decline the entire intake. It is not a guaranteed replacement for released players. Operating contracts extend for one season at unchanged rates. Existing wages, facility upkeep and arrears carry forward; no cash or personal reserve resets. Trading demand follows the new tier; contracts that are not expiring keep their wages after relegation. Choose a new capital plan after confirmation.";
+                uncertainty = "No upfront payment. Annual broadcast and sponsorship renew at the published next-tier rates. Jonas Reed recommends renewing or releasing each expiring player contract; your choices set the new wages and lengths from next week. Renewal offers start halfway between current pay and the next-season division wage reference, then reflect age and squad standing. Released players leave on free transfers. Any academy intake shown below joins on three-year contracts, with wages from next week; you can decline the entire intake. It is not a guaranteed replacement for released players. Operating contracts extend for one season at unchanged rates. Existing wages, facility upkeep and arrears carry forward; no cash or personal reserve resets. Trading demand follows the new tier; contracts that are not expiring keep their wages after relegation. Choose a new capital plan after confirmation.";
                 break;
             case Allocation.InjectCapital:
                 title = "Inject owner capital"; upfront = -command.Amount; total = command.Amount;
@@ -184,7 +222,8 @@ public static class Proposals
         // The forecast runs the actual rollover on a clone, so it includes the chosen renewal wages and releases.
         if (renewal is not null) { forecastWorld = WorldCodec.Clone(world); Seasons.StartNext(forecastWorld, command.ContractOverrides, command.DeclineAcademy); }
         var forecast = Finance.Forecast(forecastWorld, club.Id, upfront, weekly,
-            Facilities.IsConstruction(command.Allocation) ? review + 1 : world.Week + 2, command.Allocation == Allocation.Hospitality);
+            Facilities.IsConstruction(command.Allocation) ? review + 1 : world.Week + 2, command.Allocation == Allocation.Hospitality,
+            recruitment is { IsFreeAgent: true } ? recruitment.ContractEndWeek : int.MaxValue);
         if (renewal is { AcademyIntake.IsEmpty: false } && forecast.LowestDownside < 0)
             reasons.Add("The downside forecast cannot cover these academy contracts. Decline this intake or add owner funding before renewal.");
         if (Facilities.IsConstruction(command.Allocation) || RecruitmentMarket.IsSigning(command.Allocation))
@@ -216,11 +255,14 @@ public static class Proposals
         switch (proposal.Command.Allocation)
         {
             case Allocation.Acquire:
-                Finance.Post(world, "owner", -b.PurchasePrice, CashKind.Purchase, reference);
-                Finance.Post(world, "seller", b.PurchasePrice, CashKind.Purchase, reference);
-                world.OwnerInvested = b.PurchasePrice;
+                Finance.Post(world, "owner", -proposal.TotalCommitment, CashKind.Purchase, reference);
+                Finance.Post(world, "seller", proposal.TotalCommitment, CashKind.Purchase, reference);
+                world.OwnerInvested = proposal.TotalCommitment;
                 world.Status = CareerStatus.Active;
                 world.Decisions.Add(new(new(1), 0, true, "Choose the opening capital plan"));
+                break;
+            case Allocation.Counteroffer:
+                Acquisition.Submit(world, proposal.Command.Amount);
                 break;
             case Allocation.StartNextSeason:
                 Seasons.StartNext(world, proposal.Command.ContractOverrides, proposal.Command.DeclineAcademy);
@@ -247,15 +289,23 @@ public static class Proposals
                 var windowEnd = Seasons.StartWeek(world) + (proposal.Command.Allocation == Allocation.Recruitment ? 3 : RecruitmentMarket.Window(world).Closes + 1);
                 world.Negotiations.Add(new(world.History.Count + 1, seller.Id, target.Id, Math.Min(world.Week + 2, windowEnd), proposal.UpfrontCash, proposal.WeeklyCost, proposal.Forecast.Id));
                 break;
+            case Allocation.FreeAgentRecruitment:
+                var freeTerms = proposal.Recruitment!;
+                var recommendation = FreeAgents.RecommendWithEvidence(world)!;
+                world.FreeAgentBids.Add(new(world.History.Count + 1, freeTerms.Player.Id, freeTerms.WeeklyWage,
+                    freeTerms.ContractEndWeek, world.Week + 1, proposal.Forecast.Id));
+                world.MandateApproaches.Add(new(proposal.Forecast.Id, recommendation.Evidence, null));
+                break;
         }
         if (Seasons.IsCapitalPlan(proposal.Command.Allocation))
         {
             world.AllocationChosen = true;
             world.Decisions = world.Decisions.Select(d => !d.Resolved && d.Required ? d with { Resolved = true } : d).ToList();
         }
-        world.History.Add(new(world.Week, proposal.Command, proposal.Executive, proposal.Title, proposal.Forecast) { Recruitment = proposal.Recruitment, Renewal = proposal.Renewal });
+        var outcome = proposal.Command.Allocation == Allocation.Counteroffer ? Acquisition.Response(world.AcquisitionOffer!) : proposal.Title;
+        world.History.Add(new(world.Week, proposal.Command, proposal.Executive, outcome, proposal.Forecast) { Recruitment = proposal.Recruitment, Renewal = proposal.Renewal });
         world.Revision++;
-        var receipt = new CommitReceipt(commandId, proposal.Id, world.Revision, proposal.Title);
+        var receipt = new CommitReceipt(commandId, proposal.Id, world.Revision, outcome);
         world.Commands.Add(commandId, receipt);
         WorldFactory.Validate(world);
         return receipt;

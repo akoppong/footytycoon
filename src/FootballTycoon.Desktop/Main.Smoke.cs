@@ -12,6 +12,8 @@ public partial class Main
         {
             await Settled();
             var trainingProbe = OS.GetCmdlineUserArgs().Contains("--training-smoke-test");
+            var freeAgentProbe = OS.GetCmdlineUserArgs().Contains("--free-agent-smoke-test");
+            var freeAgentChecked = false;
             // Verify the engine applied the weight axes; StringName keys silently used Archivo's 600 default.
             var textServer = TextServerManager.GetPrimaryInterface();
             var weightTag = textServer.NameToTag("wght");
@@ -54,6 +56,112 @@ public partial class Main
                     list.ScrollVertical = 0;
                 }
             }
+            if (OS.GetCmdlineUserArgs().Contains("--mandate-smoke-test"))
+            {
+                await MandateSmoke(output, Capture);
+                GetTree().Quit(); return;
+            }
+            if (OS.GetCmdlineUserArgs().Contains("--playable-start-recovery-smoke-test"))
+            {
+                var checkpointPath = OS.GetEnvironment("FT_PLAYABLE_START_CHECKPOINT");
+                var bytes = System.IO.File.ReadAllBytes(checkpointPath);
+                var checkpoint = WorldCodec.Decode(bytes);
+                if (checkpoint.Week != 52 || checkpoint.Season != 2 || checkpoint.Status != CareerStatus.Active)
+                    throw new InvalidOperationException("Expected the ordinary E01B season-two checkpoint.");
+                var probeDirectory = System.IO.Path.Combine(output, "recovery-vault");
+                if (System.IO.Directory.Exists(probeDirectory)) throw new InvalidOperationException("Use a fresh recovery output directory.");
+                await session.DisposeAsync();
+                saveDirectory = probeDirectory;
+                var vault = new FootballTycoon.Infrastructure.LocalSaveVault(saveDirectory);
+                var saved = vault.Write(bytes, Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), null, "E01B ordinary season-two start");
+                session = new FootballTycoon.Application.GameSession(vault);
+                view = await session.QueryAsync();
+                ShowSaves(); await Settled();
+                await Capture("Playable-start-recovery");
+                await Press("Load this checkpoint");
+                var recoveredBytes = await session.ExportCheckpointAsync();
+                if (!bytes.AsSpan().SequenceEqual(recoveredBytes) || inboxSelection != "resume" || auxiliary != "")
+                    throw new InvalidOperationException("Desktop recovery changed the common start or failed to restore context.");
+                foreach (var scale in new[] { 100, 125, 150 })
+                {
+                    textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render();
+                    await Capture("Playable-start-loaded");
+                }
+                textScale = 100; Theme.DefaultFontSize = 14; Render();
+                GetViewport().GuiReleaseFocus();
+                _Input(new InputEventKey { Keycode = advanceKey, Pressed = true });
+                await Settled();
+                if (view.Week <= checkpoint.Week) throw new InvalidOperationException("Keyboard continuation did not advance.");
+                while (checkpoint.Week < view.Week) Simulation.AdvanceWeek(checkpoint);
+                var advancedBytes = await session.ExportCheckpointAsync();
+                if (!WorldCodec.Encode(checkpoint).AsSpan().SequenceEqual(advancedBytes))
+                    throw new InvalidOperationException("Recovered keyboard advance differs from production simulation.");
+                if (!bytes.AsSpan().SequenceEqual(vault.Read(saved.SnapshotId).WorldBytes)
+                    || !bytes.AsSpan().SequenceEqual(System.IO.File.ReadAllBytes(checkpointPath)))
+                    throw new InvalidOperationException("Recovery overwrote the common checkpoint.");
+                await Capture("Playable-start-advanced");
+                GD.Print("PLAYABLE START RECOVERY PASS: real checkpoint, recovery callback, exact bytes, three text scales, keyboard advance and preserved source.");
+                GetTree().Quit(); return;
+            }
+            if (OS.GetCmdlineUserArgs().Contains("--acquisition-smoke-test"))
+            {
+                var opening = await session.SaveAsync("Before acquisition probe");
+                foreach (var percent in new[] { 99, 84 })
+                {
+                    await session.LoadAsync(opening.SnapshotId); view = await session.QueryAsync();
+                    var cash = view.ClubCash; var personal = view.PersonalReserve;
+                    var offered = view.AcquisitionAskingPrice * percent / 100;
+                    counterofferDraft = null;
+                    foreach (var scale in new[] { 100, 150 })
+                    {
+                        textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render();
+                        await CaptureSection("Make one lower offer", $"Counteroffer-{percent}-input");
+                    }
+                    // Enter text without submitting it: Review must apply the displayed amount.
+                    var input = Descendants(content).OfType<SpinBox>().Single().GetLineEdit();
+                    input.GrabFocus(); await Settled();
+                    input.Text = (offered / 100).ToString();
+                    input.EmitSignal(LineEdit.SignalName.TextChanged, input.Text);
+                    if (GetViewport().GuiGetFocusOwner() != input) throw new InvalidOperationException("Price entry did not receive keyboard focus.");
+                    var previousKey = advanceKey; advanceKey = Key.Key2;
+                    _Input(new InputEventKey { Keycode = Key.Key2, Pressed = true });
+                    await Settled();
+                    advanceKey = previousKey;
+                    if (selected is not null) throw new InvalidOperationException("Advance shortcut interrupted price entry.");
+                    await Capture($"Counteroffer-{percent}-typed-price");
+                    await Press("Review counteroffer →"); await Press("Review final terms");
+                    if (selected!.Command.Amount != offered) throw new InvalidOperationException("Review did not apply the entered offer.");
+                    await Capture($"Counteroffer-{percent}-terms");
+                    if (view.AcquisitionOffer is not null || view.PersonalReserve != personal)
+                        throw new InvalidOperationException("Preview consumed the offer or personal money.");
+                    await Press("Send counteroffer");
+                    var response = view.AcquisitionOffer;
+                    if (response is null || response.Accepted != (percent == 99) || response.Amount != offered
+                        || view.Status != CareerStatus.Acquisition || view.PersonalReserve != personal || view.ClubCash != cash)
+                        throw new InvalidOperationException("Seller response changed cash/control or lost the offered terms.");
+                    foreach (var scale in new[] { 100, 150 })
+                    {
+                        textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render();
+                        await CaptureSection("SELLER RESPONSE", $"Counteroffer-{percent}-response");
+                    }
+                    var saved = await session.SaveAsync("Saved seller response");
+                    await session.LoadAsync(saved.SnapshotId); view = await session.QueryAsync(); Render();
+                    if (view.AcquisitionOffer != response || controls.Any(b => GodotObject.IsInstanceValid(b)
+                        && b.IsInsideTree() && !b.IsQueuedForDeletion() && b.Text == "Review counteroffer →"))
+                        throw new InvalidOperationException("Reload reset the acquisition attempt.");
+                    await Press("Review acquisition terms →"); await Press("Review final terms");
+                    await Capture($"Counteroffer-{percent}-purchase");
+                    var price = percent == 99 ? offered : view.AcquisitionAskingPrice;
+                    if (selected!.TotalCommitment != price) throw new InvalidOperationException("Wrong final purchase price.");
+                    await Press("Confirm and commit");
+                    if (view.Status != CareerStatus.Active || view.PersonalReserve != personal - price
+                        || view.OwnerInvested != price || view.ClubCash != cash)
+                        throw new InvalidOperationException("Purchase payment did not match its confirmed terms.");
+                }
+                await session.LoadAsync(opening.SnapshotId); view = await session.QueryAsync();
+                counterofferDraft = null; selected = null; confirming = false;
+                GD.Print("ACQUISITION SMOKE PASS · accepted/rejected responses, no payment on offer, saved response and separate confirmed purchase");
+            }
             foreach (var scale in new[] { 100, 125, 150 })
             {
                 textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render(); await Capture("Acquisition");
@@ -72,6 +180,7 @@ public partial class Main
             foreach (var scale in new[] { 100, 125, 150 })
             {
                 textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render(); await Capture("Opening-comparison");
+                await CaptureSection("Build hospitality suites", "Opening-comparison-chart");
                 Preview(Allocation.Hospitality); await Settled(); await Capture("Hospitality-proposal");
                 await Press("Review final terms"); await Capture("Hospitality-terms");
                 await Press("Keep editing");
@@ -284,14 +393,64 @@ public partial class Main
                     await Capture($"Season-{season + 1}-capital-plan");
                     Preview(Allocation.PreserveReserve); await Settled();
                     await Press("Review final terms"); await Press("Confirm and commit");
+                    if (freeAgentProbe && !freeAgentChecked && view.FreeAgentRecommendation is not null)
+                    {
+                        Navigate("People"); await Press("Collapse chart");
+                        await CaptureSection("Director's free-agent recommendation", "Free-agent-recommendation");
+                        await Press("Review free-agent approach");
+                        if (selected!.BlockingReasons.Any(r => r.Contains("reserve exception", StringComparison.OrdinalIgnoreCase)))
+                            await Press("Review explicit reserve exception");
+                        if (selected is not { Recruitment.IsFreeAgent: true } || !selected.BlockingReasons.IsEmpty)
+                            throw new InvalidOperationException("Free-agent terms unavailable: " + string.Join("; ", selected?.BlockingReasons ?? []));
+                        var terms = selected.Recruitment;
+                        foreach (var scale in new[] { 100, 150 })
+                        {
+                            textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render(); await Capture("Free-agent-proposal");
+                            await CaptureSection("DIRECTOR’S TARGET", "Free-agent-contract");
+                        }
+                        textScale = 100; Theme.DefaultFontSize = 14; Render(); await Settled();
+                        var cashBefore = view.ClubCash;
+                        await Press("Review final terms"); await Capture("Free-agent-final-terms"); await Press("Confirm and commit");
+                        if (view.ClubCash != cashBefore || !view.FreeAgentApproachPending)
+                            throw new InvalidOperationException("Free-agent approval spent cash or lost its pending mandate.");
+                        Save(); await Settled(); ShowSaves(); await Settled(); await Press("Load this checkpoint");
+                        if (!view.FreeAgentApproachPending) throw new InvalidOperationException("Reload lost the free-agent mandate.");
+                        Navigate("People"); await CaptureSection("Director's free-agent recommendation", "Free-agent-pending");
+                        await session.AdvanceAsync(AdvanceTarget.Week); view = await session.QueryAsync();
+                        if (view.FreeAgentApproachPending || !view.Reviews.Any(r => r.Week == view.Week && (r.Title == "Free agent signed" || r.Title == "Free-agent approach closed")))
+                            throw new InvalidOperationException("Free-agent negotiation did not report its outcome.");
+                        if (view.Squad.SingleOrDefault(p => p.Id == terms.Player.Id) is { } signed
+                            && (signed.WeeklyWage != terms.WeeklyWage || signed.ContractEndWeek != terms.ContractEndWeek))
+                            throw new InvalidOperationException("Signed free-agent terms differ from the approved mandate.");
+                        Navigate("History"); await Capture("Free-agent-outcome");
+                        await Press("Expand chart");
+                        freeAgentChecked = true;
+                        GD.Print("FREE AGENT SMOKE PASS: recommendation, two text scales, full terms, no payment on approval, pending-save reload and negotiation outcome.");
+                    }
                 }
+                if (freeAgentProbe && !freeAgentChecked) throw new InvalidOperationException("No free-agent approach was exercised.");
                 Navigate("History"); await Capture("Three-season-history");
                 if (view.Status != CareerStatus.PrototypeComplete || view.SeasonSummaries.Length != 3)
                     throw new InvalidOperationException("Three-season milestone did not finish.");
                 if (view.SeasonSummaries.Any(s => s.Development.IsEmpty)
-                    || view.SeasonSummaries.Last().Development.Any(p => view.Squad.Single(s => s.Id == p.PlayerId).Age != p.AgeBefore + 1))
+                    || view.SeasonSummaries.Last().Development.Any(p => (view.Squad.SingleOrDefault(s => s.Id == p.PlayerId)?.Age
+                        ?? view.RetiredFormerPlayers.SingleOrDefault(r => r.PlayerId == p.PlayerId)?.Age) != p.AgeBefore + 1))
                     throw new InvalidOperationException("Season development did not reach the final report and squad.");
                 Navigate("People"); await Capture("Three-season-development");
+                if (OS.GetCmdlineUserArgs().Contains("--rival-smoke-test"))
+                {
+                    if (view.RivalApproaches.IsEmpty || view.RivalApproaches.Any(a => a.Outcome == ApproachOutcome.Pending))
+                        throw new InvalidOperationException("Rival recruitment history missing or unresolved at the endpoint.");
+                    await Press("Collapse chart");
+                    foreach (var scale in new[] { 100, 150 })
+                    {
+                        textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render();
+                        await CaptureSection("Recent rival recruitment", "Rival-recruitment");
+                    }
+                    textScale = 100; Theme.DefaultFontSize = 14; Render(); await Settled();
+                    await Press("Expand chart");
+                    GD.Print("RIVAL SMOKE PASS: retained approaches and resolved outcomes visible at both text scales.");
+                }
                 if (OS.GetCmdlineUserArgs().Contains("--academy-smoke-test"))
                 {
                     if (!academyChecked || view.AcademyGraduates.IsEmpty) throw new InvalidOperationException("The academy choice path was not exercised.");
@@ -334,6 +493,150 @@ public partial class Main
                     GD.Print("TRAINING SMOKE PASS: proposal, confirmed cost, saved project, delivery, upkeep and seasonal development evidence.");
                 }
                 GD.Print("SEASON SMOKE PASS: renewal UI, contract recommendations with an override and accept-all, annual plans, three season reports and final endpoint.");
+            }
+            if (OS.GetCmdlineUserArgs().Contains("--owner-depth-smoke-test"))
+            {
+                // A separate controlled career: fifteen players, every role minimum met, outside a window.
+                var fixture = WorldFactory.Create(2026);
+                fixture.FreeAgents.Clear(); fixture.RetirementNotices.Clear(); fixture.Reviews.Clear();
+                foreach (var club in fixture.Clubs)
+                    club.Players = club.Players.Select(p => p with { Age = Math.Min(p.Age, 30) }).ToList();
+                foreach (var allocation in new[] { Allocation.Acquire, Allocation.PreserveReserve })
+                    Proposals.Commit(fixture, allocation.ToString(), fixture.Revision, Proposals.Preview(fixture, new(allocation), fixture.Revision));
+                while (fixture.Week < 3) Simulation.AdvanceWeek(fixture);
+                var owned = fixture.OwnedClub;
+                var retained = owned.Players.GroupBy(p => p.Role).SelectMany(g => g.Take(Contracts.Minimum.Single(m => m.Role == g.Key).Minimum)).ToList();
+                var removed = owned.Players.Except(retained).ToArray(); owned.Players = retained;
+                foreach (var player in removed)
+                {
+                    fixture.Obligations = fixture.Obligations.Select(o => o.Description == $"Player contract {player.ContractId.Value}" ? o with { EndWeek = fixture.Week } : o).ToList();
+                    fixture.FreeAgents.Add(new(player with
+                    {
+                        ContractEndWeek = fixture.Week,
+                        TrainingExposure = 0,
+                        Age = 25,
+                        Ability = 1,
+                        WeeklyWage = player == removed[0] ? 10000 : 1000000000
+                    }, owned.Id, fixture.Week));
+                }
+                Finance.Post(fixture, WorldFactory.Account(owned.Id), 1000000000 - owned.Cash, CashKind.Rescue, "Controlled depth probe funding");
+                while (RandomStreams.Next(WorldCodec.Clone(fixture), $"free-agent-negotiation/{fixture.History.Count + 1}", 100) >= 70) fixture.Seed++;
+                WorldFactory.Validate(fixture);
+                var vault = new FootballTycoon.Infrastructure.LocalSaveVault(saveDirectory);
+                var checkpoint = vault.Write(WorldCodec.Encode(fixture), Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), null, "owner-depth-probe");
+                await session.LoadAsync(checkpoint.SnapshotId); view = await session.QueryAsync();
+                selected = null; confirming = false; chartExpanded = false; Navigate("People"); await Settled();
+                if (view.Squad.Length != 15 || view.FreeAgentRecommendation is not { Player.Ability: 1 })
+                    throw new InvalidOperationException("Missing outside-window emergency depth recommendation.");
+                foreach (var scale in new[] { 100, 150 })
+                {
+                    textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render(); await Settled();
+                    await CaptureSection("Director's free-agent recommendation", "Owner-depth-recommendation");
+                }
+                await Press("Review free-agent approach");
+                if (selected is not { Recruitment.IsFreeAgent: true } || !selected.BlockingReasons.IsEmpty
+                    || !selected.Uncertainty.Contains("depth without improving", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Depth terms or weaker-starter disclosure are missing.");
+                var terms = selected.Recruitment;
+                foreach (var scale in new[] { 100, 150 })
+                {
+                    textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render(); await Capture("Owner-depth-proposal");
+                    await CaptureSection("DIRECTOR’S TARGET", "Owner-depth-contract");
+                }
+                textScale = 100; Theme.DefaultFontSize = 14; Render(); await Settled();
+                var cash = view.ClubCash;
+                await Press("Review final terms"); await Capture("Owner-depth-final-terms"); await Press("Confirm and commit");
+                if (view.ClubCash != cash || !view.FreeAgentApproachPending || view.Squad.Length != 15)
+                    throw new InvalidOperationException("Depth approval spent cash or signed before negotiation.");
+                Save(); await Settled(); ShowSaves(); await Settled(); await Press("Load this checkpoint");
+                if (!view.FreeAgentApproachPending) throw new InvalidOperationException("Saved depth mandate was lost.");
+                await session.AdvanceAsync(AdvanceTarget.Week); view = await session.QueryAsync();
+                var signed = view.Squad.SingleOrDefault(p => p.Id == terms.Player.Id);
+                if (view.Squad.Length != 16 || view.FreeAgentApproachPending || signed is null
+                    || signed.WeeklyWage != terms.WeeklyWage || signed.ContractEndWeek != terms.ContractEndWeek)
+                    throw new InvalidOperationException("Depth signing did not preserve the approved terms.");
+                Navigate("History"); await Capture("Owner-depth-outcome");
+                GD.Print("OWNER DEPTH SMOKE PASS: outside-window weaker depth, two text scales, explicit approval, no approval payment, pending-save reload and exact signed terms.");
+            }
+            if (OS.GetCmdlineUserArgs().Contains("--retirement-smoke-test"))
+            {
+                // Isolate two retiring keepers from the generated background market and veterans.
+                var fixture = WorldFactory.Create(2026);
+                fixture.FreeAgents.Clear(); fixture.RetirementNotices.Clear(); fixture.Reviews.Clear();
+                foreach (var club in fixture.Clubs)
+                    club.Players = club.Players.Select(p => p with { Age = Math.Min(p.Age, 30) }).ToList();
+                void CommitFixture(Allocation allocation)
+                {
+                    var proposal = Proposals.Preview(fixture, new OwnerCommand(allocation) { DeclineAcademy = allocation == Allocation.StartNextSeason }, fixture.Revision);
+                    Proposals.Commit(fixture, Guid.NewGuid().ToString("N"), fixture.Revision, proposal);
+                }
+                CommitFixture(Allocation.Acquire); CommitFixture(Allocation.PreserveReserve);
+                var keepers = fixture.OwnedClub.Players.Where(p => p.Role == Role.Goalkeeper).ToArray();
+                var forward = fixture.OwnedClub.Players.First(p => p.Role == Role.Forward);
+                foreach (var player in keepers.Append(forward))
+                {
+                    var end = player.Role == Role.Goalkeeper ? 52 : 156;
+                    fixture.OwnedClub.Players[fixture.OwnedClub.Players.IndexOf(player)] = player with { Age = player.Role == Role.Goalkeeper ? 41 : 37, ContractEndWeek = end };
+                    fixture.Obligations = fixture.Obligations.Select(o => o.Description == $"Player contract {player.ContractId.Value}" ? o with { EndWeek = end } : o).ToList();
+                }
+                async Task LoadFixture()
+                {
+                    var vault = new FootballTycoon.Infrastructure.LocalSaveVault(saveDirectory);
+                    var checkpoint = vault.Write(WorldCodec.Encode(fixture), Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), null, "retirement-probe");
+                    await session.LoadAsync(checkpoint.SnapshotId); view = await session.QueryAsync();
+                    selected = null; confirming = false; chartExpanded = false;
+                    Navigate("People"); await Settled();
+                }
+                while (fixture.Week < 51) Simulation.AdvanceWeek(fixture);
+                await LoadFixture();
+                if (view.PendingRetirements.Length != 2) throw new InvalidOperationException("Expected two announced goalkeeper retirements.");
+                foreach (var scale in new[] { 100, 150 })
+                {
+                    textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render();
+                    await CaptureSection("Retirement plans", "Retirement-announcements");
+                }
+                await session.AdvanceAsync(AdvanceTarget.Week); view = await session.QueryAsync();
+                Preview(Allocation.StartNextSeason, declineAcademy: true); await Settled();
+                if (selected is not { Renewal.Retired: 2 } || !selected.BlockingReasons.IsEmpty
+                    || !selected.Renewal.Shortages.Any(s => s.StartsWith("Goalkeeper: 0")))
+                    throw new InvalidOperationException("Fixed retirement terms must disclose the shortage and permit renewal.");
+                foreach (var scale in new[] { 100, 150 })
+                {
+                    textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render();
+                    await CaptureSection("JONAS REED · SPORTING DIRECTOR · EXPIRING CONTRACTS", "Retirement-contracts");
+                }
+                await Press("Review final terms"); await CaptureSection("JONAS REED · SPORTING DIRECTOR · EXPIRING CONTRACTS", "Retirement-final-terms");
+                await Press("Confirm and commit");
+                if (view.RetiredFormerPlayers.Length != 2 || view.Squad.Any(p => p.Role == Role.Goalkeeper))
+                    throw new InvalidOperationException("Renewal did not apply the mandatory departures.");
+                Navigate("Owner Desk");
+                foreach (var scale in new[] { 100, 150 })
+                {
+                    textScale = scale; Theme.DefaultFontSize = 14 * scale / 100; Render();
+                    await Capture("Retirement-next-capital-plan");
+                }
+                Preview(Allocation.PreserveReserve); await Settled();
+                await Press("Review final terms"); await Press("Confirm and commit");
+                var saved = await session.SaveAsync("retirement-result"); await session.LoadAsync(saved.SnapshotId);
+                await session.AdvanceAsync(AdvanceTarget.Week); view = await session.QueryAsync();
+                if (view.Week != 53 || view.RetiredFormerPlayers.Length != 2)
+                    throw new InvalidOperationException("Saved retirements or shortage advance failed.");
+                fixture = WorldCodec.Decode(await session.ExportCheckpointAsync());
+                while (fixture.Week < 155)
+                {
+                    if (fixture.Status == CareerStatus.SeasonReview)
+                    { CommitFixture(Allocation.StartNextSeason); CommitFixture(Allocation.PreserveReserve); }
+                    var previousWeek = fixture.Week;
+                    Simulation.AdvanceWeek(fixture);
+                    if (fixture.Week == previousWeek) throw new InvalidOperationException("Retirement fixture stopped before its final season: " + fixture.Status);
+                }
+                await LoadFixture(); await session.AdvanceAsync(AdvanceTarget.Week); view = await session.QueryAsync();
+                if (view.Status != CareerStatus.PrototypeComplete || !view.RetiredFormerPlayers.Any(p => p.PlayerId == forward.Id && p.Age == 40)
+                    || !view.SeasonSummaries.Last().Development.Any(p => p.PlayerId == forward.Id))
+                    throw new InvalidOperationException("Final-season retirement lost the named development history.");
+                textScale = 100; Theme.DefaultFontSize = 14; Navigate("People");
+                await CaptureSection("Player departures", "Retirement-archive");
+                GD.Print("RETIREMENT SMOKE PASS: controlled announcements, fixed renewal, shortage advance, saved retirements and final-season history.");
             }
             GD.Print($"SMOKE PASS: acquisition, all plan previews, final confirmations, required-decision guards, next review, six workspaces at three text scales, chart collapse, review filing/restoration, funding terms, settings, save/load and resume; {DisplayServer.GetName()}");
             GetTree().Quit();

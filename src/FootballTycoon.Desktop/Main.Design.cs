@@ -110,11 +110,11 @@ public partial class Main
     }
     private void Navigate(string name)
     {
-        workspace = name; selected = null; confirming = false; auxiliary = ""; Render();
+        ClearMandateEditor(); workspace = name; selected = null; confirming = false; auxiliary = ""; Render();
     }
     private void SelectInbox(string id)
     {
-        workspace = "Owner Desk"; auxiliary = ""; selected = null; confirming = false; inboxSelection = id; Render();
+        ClearMandateEditor(); workspace = "Owner Desk"; auxiliary = ""; selected = null; confirming = false; inboxSelection = id; Render();
     }
     private void BuildShell()
     {
@@ -137,9 +137,9 @@ public partial class Main
                 ? Caption(ShortMoney(metric.Item2), White, 18)
                 : KeyNumber(ShortMoney(metric.Item2), 26, White));
         }
-        var advance = Button(selected is not null ? "Time is held" : view.Status == CareerStatus.Acquisition ? "Review purchase" : view.Status == CareerStatus.SeasonReview ? "Review next season" : !view.AllocationChosen ? "Choose a plan" : "Continue →", ContinueCareer);
+        var advance = Button(selected is not null || mandateDraft is not null ? "Time is held" : view.Status == CareerStatus.Acquisition ? "Review purchase" : view.Status == CareerStatus.SeasonReview ? "Review next season" : !view.AllocationChosen ? "Choose a plan" : "Continue →", ContinueCareer);
         advance.CustomMinimumSize = new Vector2(155, 0); advance.SizeFlagsHorizontal = SizeFlags.Fill; Primary(advance); top.AddChild(advance);
-        if (selected is not null || auxiliary != "" || view.Status is CareerStatus.LostControl or CareerStatus.PrototypeComplete)
+        if (selected is not null || mandateDraft is not null || auxiliary != "" || view.Status is CareerStatus.LostControl or CareerStatus.PrototypeComplete)
             Unavailable(advance, "Finish or leave this screen before advancing. Completed careers cannot advance.");
         else advance.TooltipText = $"{advanceKey}: continue to the next review or required decision.";
         var navPanel = Surface(Navy, 4); shell.AddChild(navPanel);
@@ -166,12 +166,12 @@ public partial class Main
             var b = Button(item.Item1, item.Item2); b.SizeFlagsHorizontal = SizeFlags.Fill; b.AutowrapMode = TextServer.AutowrapMode.Off; b.CustomMinimumSize = Vector2.Zero;
             b.AddThemeFontSizeOverride("font_size", 11 * textScale / 100); nav.AddChild(b);
         }
-        if (auxiliary == "" && (selected is not null || !view.AllocationChosen || view.Status != CareerStatus.Active))
+        if (auxiliary == "" && (selected is not null || mandateDraft is not null || !view.AllocationChosen || view.Status != CareerStatus.Active))
         {
             var banner = Surface(new Color("f3e7cc"), 8); shell.AddChild(banner);
             banner.AddChild(Caption(view.Status is CareerStatus.LostControl or CareerStatus.PrototypeComplete
                 ? $"{view.Status.ToString().ToUpperInvariant()}  ·  Review your season in History."
-                : selected is not null ? "TIME IS HELD  ·  Review the terms. Nothing is committed until you confirm."
+                : selected is not null || mandateDraft is not null ? "TIME IS HELD  ·  Review the terms. Nothing is committed until you confirm."
                 : view.Status == CareerStatus.Acquisition ? "NEW CAREER  ·  Review the acquisition before taking control."
                 : view.Status == CareerStatus.Administration ? "ADMINISTRATION  ·  Review overdue obligations in Business."
                 : view.Status == CareerStatus.SeasonReview ? "SEASON COMPLETE  ·  Review next season’s renewals before continuing."
@@ -179,7 +179,7 @@ public partial class Main
         }
         // The opening decision carries its own per-plan cash charts; the season chart has nothing to show before a plan is chosen.
         var openingDecision = view.Status == CareerStatus.Active && !view.AllocationChosen && workspace == "Owner Desk" && selected is null && inboxSelection is "brief" or "resume";
-        if (view.Status != CareerStatus.Acquisition && auxiliary == "" && !openingDecision) BuildSeasonLine();
+        if (view.Status != CareerStatus.Acquisition && auxiliary == "" && !openingDecision && mandateDraft is null) BuildSeasonLine();
         var body = new HBoxContainer { SizeFlagsVertical = SizeFlags.ExpandFill }; body.AddThemeConstantOverride("separation", 0); shell.AddChild(body);
         var acquisition = view.Status == CareerStatus.Acquisition && workspace == "Owner Desk" && selected is null && auxiliary == "";
         if (!acquisition && auxiliary == "") BuildInbox(Pane(body, new Color("f1ede3"), textScale == 150 ? 235 : 218));
@@ -244,7 +244,7 @@ public partial class Main
         box.AddChild(Caption(selected is null ? $"{Calendar.SeasonName(view.Season)} · {Calendar.Day(view.Week).ToUpperInvariant()}" : "NOT YET COMMITTED"));
         if (selected is { } railProposal)
         {
-            var action = Button(confirming ? "Confirm and commit" : "Review final terms", () => { if (confirming) CommitSelected(); else { confirming = true; Render(); } });
+            var action = Button(confirming ? CommitLabel : "Review final terms", () => { if (confirming) CommitSelected(); else { confirming = true; Render(); } });
             Primary(action); box.AddChild(action);
             if (!railProposal.BlockingReasons.IsEmpty) Unavailable(action, string.Join("\n", railProposal.BlockingReasons));
             box.AddChild(Button(confirming ? "Keep editing" : "Back to comparison", () => { if (confirming) confirming = false; else selected = null; Render(); }));
@@ -260,7 +260,7 @@ public partial class Main
         {
             Fact(box, proposal.Command.Allocation == Allocation.Acquire ? "Personal payment to seller" : proposal.Command.Allocation == Allocation.InjectCapital ? "Personal transfer to club" : "Upfront / fee ceiling",
                 Money.Format(proposal.Command.Allocation == Allocation.Acquire ? proposal.TotalCommitment : proposal.Command.Allocation == Allocation.InjectCapital ? proposal.Command.Amount : proposal.UpfrontCash));
-            if (proposal.Command.Allocation != Allocation.Acquire && proposal.Renewal is null) Fact(box, "Continuing cost", Money.Format(proposal.WeeklyCost) + "/week");
+            if (proposal.Command.Allocation is not (Allocation.Acquire or Allocation.Counteroffer) && proposal.Renewal is null) Fact(box, "Continuing cost", Money.Format(proposal.WeeklyCost) + "/week");
             foreach (var reason in proposal.BlockingReasons) box.AddChild(Label("BLOCKED · " + reason, 12));
         }
         else
@@ -281,12 +281,16 @@ public partial class Main
     private void RenderDesk()
     {
         if (view.Status == CareerStatus.Acquisition) { Acquisition(); return; }
+        var mandates = Card(); mandates.AddChild(Label("Staff instructions", 20));
+        mandates.AddChild(Label(MandateNames(view.Mandates.Current.Manager, view.Mandates.Current.Director), 14));
+        mandates.AddChild(Button("Review staff mandates", () => Navigate("People")));
         if (inboxSelection.StartsWith("review:") && chosenReview is not null)
         {
             var card = Card(); card.AddChild(Caption($"REVIEW · {Calendar.FullDay(chosenReview.Week).ToUpperInvariant()}")); card.AddChild(Label(chosenReview.Title, 28));
             card.AddChild(Label(chosenReview.Evidence));
             var original = view.History.LastOrDefault(h => h.OriginalForecast.Id == chosenReview.ForecastId);
             if (original is not null) Comparison(card, original, chosenReview.Week);
+            if (original?.Recruitment is { IsFreeAgent: true }) ApproachMandate(card, original.OriginalForecast.Id);
             card.AddChild(Button(filedReviews.Contains(ReviewKey(chosenReview)) ? "Restore to inbox" : "File away", () =>
             {
                 var key = ReviewKey(chosenReview); if (!filedReviews.Add(key)) filedReviews.Remove(key); SelectInbox("brief");
@@ -334,26 +338,54 @@ public partial class Main
         if (view.Reviews.LastOrDefault() is { } review) ReviewCard(review);
         if (view.Results.LastOrDefault() is { } latest) MatchCard(latest);
     }
+    private long? counterofferDraft;
+    private string CommitLabel => selected?.Command.Allocation == Allocation.Counteroffer ? "Send counteroffer" : "Confirm and commit";
+
     private void Acquisition()
     {
         var card = Card(); card.AddChild(Caption("NEW CAREER · ACQUISITION"));
         card.AddChild(Label("A club worth building.", 38)); card.AddChild(Label("Stonebridge Football Club", 28));
         card.AddChild(Label("An established local club with a competitive squad and limited hospitality. Supporters value continuity. Decide what deserves capital while Mara Ellis keeps the bills covered."));
         var metrics = new GridContainer { Columns = 2 }; card.AddChild(metrics);
-        Metric(metrics, "ASKING PRICE · PERSONAL CASH", Money.Format(Balance.Load().PurchasePrice), emphasis: true);
+        Metric(metrics, "ASKING PRICE · PERSONAL CASH", Money.Format(view.AcquisitionAskingPrice), emphasis: true);
         Metric(metrics, "CLUB CASH AT TAKEOVER", Money.Format(view.ClubCash), emphasis: true);
-        Metric(metrics, "YOUR RESERVE AFTER PURCHASE", Money.Format(view.PersonalReserve - Balance.Load().PurchasePrice));
+        Metric(metrics, "YOUR RESERVE AFTER PURCHASE", Money.Format(view.PersonalReserve - view.AcquisitionPrice));
         Metric(metrics, "ANNUAL SQUAD WAGES", Money.Format(view.AnnualWages));
         card.AddChild(Caption("OBLIGATIONS YOU INHERIT"));
         foreach (var obligation in view.Obligations.GroupBy(o => o.Kind))
             Fact(card, obligation.Key.ToString(), Money.Format(obligation.Sum(o => o.WeeklyAmount)) + "/week · signed net");
         card.AddChild(Label("The purchase pays the seller. The club receives no new cash. No opening debt; ownership authority covers capital and priorities, while staff run football operations.", 13));
+        if (view.AcquisitionOffer is { } offer)
+        {
+            card.AddChild(Caption("SELLER RESPONSE"));
+            card.AddChild(Label(FootballTycoon.Core.Acquisition.Response(offer), 16));
+            Fact(card, "Purchase price available", Money.Format(view.AcquisitionPrice));
+        }
         var buy = Button("Review acquisition terms →", () => Preview(Allocation.Acquire)); Primary(buy); card.AddChild(buy);
+        if (view.AcquisitionOffer is null)
+        {
+            var negotiation = Card(); negotiation.AddChild(Label("Make one lower offer", 24));
+            negotiation.AddChild(Label("Name an equity price from your personal money. The seller may reject it; the asking price will remain available. Sending an offer does not buy the club.", 14));
+            negotiation.AddChild(Caption("YOUR OFFER · POUNDS"));
+            var amount = new SpinBox
+            {
+                MinValue = 1,
+                MaxValue = Math.Min(view.PersonalReserve / 100, view.AcquisitionAskingPrice / 100 - 1),
+                Step = 1,
+                Value = (counterofferDraft ?? view.AcquisitionAskingPrice * 90 / 100) / 100,
+                Prefix = "£",
+                CustomMinimumSize = new Vector2(220, 44)
+            };
+            amount.ValueChanged += value => counterofferDraft = checked((long)value * 100);
+            negotiation.AddChild(amount);
+            negotiation.AddChild(Button("Review counteroffer →", () => { amount.Apply(); Preview(Allocation.Counteroffer, checked((long)amount.Value * 100)); }));
+        }
     }
     private void RecruitmentHistory(VBoxContainer card, DecisionRecord decision)
     {
         if (decision.Recruitment is not { } terms) return;
-        card.AddChild(Label($"Approved target: {terms.Player.Name} · {terms.Seller}\nFee ceiling {Money.Format(terms.FeeCeiling)} · {Money.Format(terms.WeeklyWage)}/week · contract through {Calendar.FullDay(terms.ContractEndWeek)}. These are the saved mandate terms; the negotiation outcome is reported separately.", 14));
+        card.AddChild(Label($"Approved target: {terms.Player.Name} · {terms.Seller}\nFee ceiling {Money.Format(terms.FeeCeiling)} · {Money.Format(terms.WeeklyWage)}/week · contract through {Calendar.FullDay(terms.ContractEndWeek)}. These are the saved approved terms; the negotiation outcome is reported separately.", 14));
+        if (terms.IsFreeAgent) ApproachMandate(card, decision.OriginalForecast.Id);
     }
 
     private void RenewalHistory(VBoxContainer card, DecisionRecord decision)
@@ -365,7 +397,7 @@ public partial class Main
         if (terms.Contracts.IsEmpty) return;
         var changed = terms.Contracts.Where(c => c.Chosen != c.Recommended).ToArray();
         var released = terms.Contracts.Where(c => c.Chosen == ContractAction.Release).Select(c => c.Name).ToArray();
-        card.AddChild(Label($"Expiring contracts: {terms.Renewed} renewed, {terms.Released} released. Annual wages {Money.Format(terms.ExpiringAnnualWages)} → {Money.Format(terms.RenewedAnnualWages)}.\n"
+        card.AddChild(Label($"Expiring contracts: {terms.Renewed} renewed, {terms.Released} released, {terms.Retired} retired. Annual wages {Money.Format(terms.ExpiringAnnualWages)} → {Money.Format(terms.RenewedAnnualWages)}.\n"
             + $"Released on free transfers: {(released.Length == 0 ? "none" : string.Join(", ", released))}.\n"
             + (changed.Length == 0 ? "You accepted every recommendation from Jonas Reed." : "Your changes to Jonas Reed's advice: " + string.Join("; ", changed.Select(Override)) + "."), 14));
     }
@@ -385,7 +417,11 @@ public partial class Main
         }
         var overrides = proposal.Command.ContractOverrides;
         card.AddChild(Caption("JONAS REED · SPORTING DIRECTOR · EXPIRING CONTRACTS"));
-        card.AddChild(Label($"Squad minimum: {string.Join(", ", Contracts.Minimum.Select(m => $"{m.Minimum} {m.Role.ToString().ToLowerInvariant()}s"))} and {Contracts.MinimumSquad} players in all. Released players are not replaced automatically.", 12));
+        card.AddChild(Label($"Voluntary release minimum: {string.Join(", ", Contracts.Minimum.Select(m => $"{m.Minimum} {m.Role.ToString().ToLowerInvariant()}s"))} and {Contracts.MinimumSquad} players in all. Announced retirement is fixed even when it leaves a shortage. Replacements are not automatic.", 12));
+        if (renewal.Retired > 0)
+            card.AddChild(Label("Fixed retirements: " + string.Join(", ", renewal.Contracts.Where(c => c.Chosen == ContractAction.Retire).Select(c => c.Name)) + ". Wages end with the existing contracts; unpaid arrears remain owed.", 14));
+        if (!renewal.Shortages.IsEmpty)
+            card.AddChild(Label("Expected cover after these terms and any proposed academy intake: " + string.Join("; ", renewal.Shortages) + ". Fixed retirements can leave a shortage; voluntary releases still require minimum cover. Young graduates do not guarantee first-team readiness; affordable replacements are not guaranteed.", 14));
         if (renewal.RaisesHeld) card.AddChild(Label("Raises are held at current wages so the recommended renewals stay within the wage budget.", 13));
         if (confirming)
         {
@@ -395,7 +431,9 @@ public partial class Main
             card.AddChild(Label(changed.Length == 0 ? "You are accepting every recommendation." : "Your changes to the director's advice: " + string.Join("; ", changed.Select(Override)) + ".", 14));
             return;
         }
-        card.AddChild(Label(overrides.IsEmpty ? "Showing Jonas's recommendations. Choose a player to reverse his advice; the terms and forecast update."
+        card.AddChild(Label(overrides.IsEmpty ? renewal.Contracts.All(c => c.Chosen == ContractAction.Retire)
+            ? "Every expiring contract is a fixed retirement. Review the final terms to record these departures."
+            : "Showing Jonas's recommendations. Choose a non-retiring player to reverse his advice; the terms and forecast update."
             : $"{overrides.Length} of {renewal.PlayerContracts} recommendations reversed.", 13));
         if (!overrides.IsEmpty) card.AddChild(Button("Accept all recommendations", () => Preview(Allocation.StartNextSeason, declineAcademy: proposal.Command.DeclineAcademy)));
         foreach (var contract in renewal.Contracts)
@@ -403,6 +441,7 @@ public partial class Main
             var row = Stack(card, 2);
             row.AddChild(Label($"{contract.Name} · {contract.Role} · Age {contract.Age} · Ability {contract.Ability} · now {Money.Format(contract.CurrentWage)}/wk", 14));
             row.AddChild(Label(contract.Reason, 12));
+            if (contract.Chosen == ContractAction.Retire) continue;
             var toggled = (overrides.Contains(contract.PlayerId) ? overrides.Remove(contract.PlayerId) : overrides.Add(contract.PlayerId))
                 .Sort((a, b) => a.Value.CompareTo(b.Value));
             var id = contract.PlayerId;
@@ -437,6 +476,13 @@ public partial class Main
             Fact(card, "Personal reserve after purchase", Money.Format(view.PersonalReserve - proposal.TotalCommitment));
             Fact(card, "Club cash after purchase", Money.Format(view.ClubCash));
         }
+        else if (proposal.Command.Allocation == Allocation.Counteroffer)
+        {
+            Fact(card, "Offered equity price · subject to acceptance", Money.Format(proposal.Command.Amount));
+            Fact(card, "Personal payment now", Money.Format(0));
+            Fact(card, "Club cash · unchanged", Money.Format(view.ClubCash));
+            card.AddChild(Label("This uses your one counteroffer. Review the response, then confirm a separate purchase if you want to proceed.", 16));
+        }
         else if (proposal.Command.Allocation == Allocation.InjectCapital)
         {
             Fact(card, "Transfer from personal money to club", Money.Format(proposal.Command.Amount));
@@ -449,7 +495,7 @@ public partial class Main
             Fact(card, "Annual broadcast · current → next", $"{Money.Format(renewal.CurrentAnnualBroadcast)} → {Money.Format(renewal.AnnualBroadcast)}");
             Fact(card, "Annual sponsorship · current → next", $"{Money.Format(renewal.CurrentAnnualSponsor)} → {Money.Format(renewal.AnnualSponsor)}");
             Fact(card, "Expiring player contracts", renewal.PlayerContracts == 0 ? "None this season"
-                : $"{renewal.PlayerContracts} · {renewal.Renewed} renewed · {renewal.Released} released");
+                : $"{renewal.PlayerContracts} · {renewal.Renewed} renewed · {renewal.Released} released · {renewal.Retired} retired");
             if (renewal.PlayerContracts > 0)
             {
                 var change = renewal.RenewedAnnualWages - renewal.ExpiringAnnualWages;
@@ -474,10 +520,11 @@ public partial class Main
         {
             Fact(card, "Director’s target", $"{recruit.Player.Name} · {recruit.Seller}");
             Fact(card, "Role / age / current ability", $"{recruit.Player.Role} · {recruit.Player.Age} · {recruit.Player.Ability}");
-            Fact(card, "Your two leading forwards · average ability", recruit.CurrentForwardAbility.ToString("0.0"));
+            Fact(card, recruit.IsFreeAgent ? $"Your leading {recruit.Player.Role.ToString().ToLowerInvariant()} players · average ability" : "Your two leading forwards · average ability",
+                (recruit.IsFreeAgent ? recruit.CurrentRoleAbility : recruit.CurrentForwardAbility).ToString("0.0"));
             Fact(card, "Contract if signed next week", $"Wages from {Calendar.FullDay(view.Week + 2)} through {Calendar.FullDay(recruit.ContractEndWeek)} · no automatic tier wage changes");
             Fact(card, "Annual wage commitment", Money.Format(recruit.WeeklyWage * Seasons.Weeks));
-            card.AddChild(Label("An additional forward competes for places; selection stays with the manager. No buyer or resale value is guaranteed.", 14));
+            card.AddChild(Label("A signing competes for places; selection stays with the manager. No buyer or resale value is guaranteed.", 14));
         }
         card.AddChild(Caption("WHAT STAYS UNCERTAIN")); card.AddChild(Label(proposal.Uncertainty));
         if (!compact) card.AddChild(Label(proposal.Forecast.Assumptions, 12));
@@ -485,7 +532,7 @@ public partial class Main
         if (!proposal.Command.ReserveException && proposal.BlockingReasons.Any(r => r.Contains("reserve exception", StringComparison.OrdinalIgnoreCase)))
             card.AddChild(Button("Review explicit reserve exception", () => { confirming = false; Preview(proposal.Command.Allocation, proposal.Command.Amount, true); }));
         if (proposal.Command.ReserveException) card.AddChild(Label("EXPLICIT EXCEPTION · You are accepting forecast cash below the advised reserve target.", 14));
-        var confirm = Button(confirming ? "Confirm and commit" : "Review final terms →", () => { if (confirming) CommitSelected(); else { confirming = true; Render(); } });
+        var confirm = Button(confirming ? CommitLabel : "Review final terms →", () => { if (confirming) CommitSelected(); else { confirming = true; Render(); } });
         Primary(confirm); card.AddChild(confirm); if (!proposal.BlockingReasons.IsEmpty) Unavailable(confirm, string.Join("\n", proposal.BlockingReasons));
         card.AddChild(Button(confirming ? "Keep editing" : "Back to comparison", () => { if (confirming) confirming = false; else selected = null; Render(); }));
     }
@@ -501,7 +548,7 @@ public partial class Main
     }
     private void ContinueCareer()
     {
-        if (busy || selected is not null || auxiliary != "") return;
+        if (busy || selected is not null || mandateDraft is not null || auxiliary != "") return;
         if (view.Status == CareerStatus.Acquisition) { Preview(Allocation.Acquire); return; }
         if (view.Status == CareerStatus.SeasonReview) { Preview(Allocation.StartNextSeason); return; }
         if (view.Status is CareerStatus.LostControl or CareerStatus.PrototypeComplete) return;
@@ -559,6 +606,7 @@ public partial class Main
         var card = Card(); card.AddChild(Caption($"{(fixture.Competition == Competition.Cup ? Cups.RoundName(fixture.CupRound).ToUpperInvariant() : "MATCH REPORT")} · {Calendar.FullDay(match.Week).ToUpperInvariant()}")); card.AddChild(Label(MatchTitle(match), 24));
         if (match.ExtraTime) card.AddChild(Label(match.Shootout is null ? "Decided after extra time." : $"Level after extra time · {match.Shootout} on penalties.", 13));
         card.AddChild(Label($"Shots {match.HomeShots}–{match.AwayShots} · Attendance {match.Attendance:N0} · Home receipts {Money.Format(match.Receipts)}", 13));
+        SelectionMandate(card, match);
         string Name(PersonId id) => view.PlayerNames.TryGetValue(id, out var name) ? name : "Unknown player";
         static string Rating(Appearance a) => (a.Rating / 10m).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
         foreach (var moment in match.Moments) card.AddChild(Label($"{moment.Minute}'  {moment.Text}{(moment.AssistId is { } assist ? $" Assist: {Name(assist)}." : "")}"));
