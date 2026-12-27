@@ -8,11 +8,14 @@ namespace FootballTycoon.Tests;
 
 public class ContractTests
 {
-    // Season one ends with every contract expiring (generated contracts otherwise first expire at week 104).
+    // Controlled first review with every contract expiring; generated terms otherwise span the first three annual boundaries.
     // Wage obligations are cut to the same week, so the world stays consistent with a real expiry.
     internal static World Expiring(Func<Player, bool>? keep = null)
     {
-        var world = SeasonTests.EndFirstSeason();
+        var world = ControlledWorld.Create();
+        SimulationTests.Commit(world, Allocation.Acquire);
+        SimulationTests.Commit(world, Allocation.PreserveReserve);
+        while (world.Week < 52) Simulation.AdvanceWeek(world);
         foreach (var club in world.Clubs)
             for (var i = 0; i < club.Players.Count; i++)
             {
@@ -260,7 +263,7 @@ public class ContractTests
     public void SchemaSevenSaveAtTheRenewalReviewMigratesAndReceivesRecommendations()
     {
         var world = Expiring();
-        var legacy = JsonNode.Parse(WorldCodec.Encode(world))!.AsObject();
+        var legacy = System.Text.Json.JsonSerializer.SerializeToNode(world)!.AsObject();
         legacy["SchemaVersion"] = 7; legacy["SimulationVersion"] = "matchday-7";
         foreach (var record in legacy["History"]!.AsArray())
         {
@@ -270,7 +273,7 @@ public class ContractTests
         var bytes = Encoding.UTF8.GetBytes(legacy.ToJsonString()); var source = bytes.ToArray();
         var migrated = WorldCodec.Decode(bytes);
         Assert.Equal(source, bytes);
-        Assert.Equal(12, migrated.SchemaVersion); Assert.Equal("academy-12", migrated.SimulationVersion);
+        Assert.Equal(24, migrated.SchemaVersion); Assert.Equal("owner-mandates-24", migrated.SimulationVersion);
         Assert.Equal(CareerStatus.SeasonReview, migrated.Status);
         Assert.All(migrated.History, h => { Assert.Null(h.Renewal); Assert.Empty(h.Command.ContractOverrides); });
         Assert.Equal(world.OwnedClub.Players, migrated.OwnedClub.Players);

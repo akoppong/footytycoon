@@ -21,7 +21,7 @@ public static class Money
 
 public enum CareerStatus { Acquisition, Active, Administration, LostControl, PrototypeComplete, SeasonReview }
 public enum Phase { Decisions, Payments, Negotiation, Matches, Development, Reporting }
-public enum Allocation { Acquire, PreserveReserve, Hospitality, Recruitment, InjectCapital, StartNextSeason, MidseasonRecruitment, MidseasonValue, MidseasonWait, Training }
+public enum Allocation { Acquire, PreserveReserve, Hospitality, Recruitment, InjectCapital, StartNextSeason, MidseasonRecruitment, MidseasonValue, MidseasonWait, Training, FreeAgentRecruitment, Counteroffer }
 public enum FacilityKind { Hospitality, Training }
 public enum AdvanceTarget { Week, Month, NextDecision }
 public enum Role { Goalkeeper, Defender, Midfielder, Forward }
@@ -82,6 +82,8 @@ public sealed record Project(ProjectId Id, ClubId ClubId, int StartedWeek, int C
 public sealed record Negotiation(int DecisionId, ClubId Seller, PersonId PlayerId, int ExpiryWeek, long FeeCeiling, long WeeklyWage, string ForecastId);
 public sealed record Decision(DecisionId Id, int DueWeek, bool Required, string Title, bool Resolved = false);
 public sealed record ForecastPoint(int Week, long BaseCash, long DownsideCash, long KnownNet);
+public sealed record CashProjection(int CreatedWeek, int HorizonWeeks, ImmutableArray<ForecastPoint> Points,
+    long LowestBase, int LowestBaseWeek, long LowestDownside, int LowestDownsideWeek);
 public sealed record Forecast(string Id, int CreatedWeek, int HorizonWeeks, ImmutableArray<ForecastPoint> Points,
     long LowestBase, int LowestBaseWeek, long LowestDownside, int LowestDownsideWeek, string Assumptions);
 public sealed record DecisionRecord(int Week, OwnerCommand Command, string Executive, string Intent, Forecast OriginalForecast)
@@ -110,6 +112,14 @@ public sealed record PlayerProgress(PersonId PlayerId, string Name, Role Role, i
 public sealed record PlayerDeparture(PersonId PlayerId, string Name, Role Role, int Age, int Ability,
     ClubId ClubId, int Week, string Reason);
 public sealed record AcademyGraduate(ClubId ClubId, int Week, Player Player);
+// Player's wage and contract here describe the expired deal; the pool has no wage obligation.
+public sealed record FreeAgent(Player Player, ClubId PreviousClubId, int AvailableSinceWeek);
+public sealed record PlayerRetirement(PersonId PlayerId, string Name, Role Role, int Age, int Ability, ClubId LastClubId, int Week);
+public sealed record RetirementNotice(PersonId PlayerId, string Name, Role Role, ClubId ClubId, ContractId ContractId, int AnnouncedWeek, int RetirementWeek);
+public sealed record FreeAgentBid(int DecisionId, PersonId PlayerId, long WeeklyWage, int ContractEndWeek, int ExpiryWeek, string ForecastId);
+public enum ApproachOutcome { Pending, Signed, Declined, Unavailable, ChecksFailed }
+public sealed record RivalApproach(int Id, ClubId ClubId, int ApprovedWeek, Player Player, long WeeklyWage,
+    int ContractEndWeek, ApproachOutcome Outcome, int? ResolvedWeek);
 public sealed record RenewalTerms(int NextSeason, int PlayerContracts, long RenewedAnnualWages,
     long AnnualBroadcast, long AnnualSponsor, long AnnualOperations, long Arrears)
 {
@@ -130,8 +140,10 @@ public sealed record RenewalTerms(int NextSeason, int PlayerContracts, long Rene
     [JsonIgnore] public long TotalAnnualWagesAfter => checked(AnnualWagesAfter + AcademyAnnualWages);
     [JsonIgnore] public int Renewed => Contracts.Count(c => c.Chosen == ContractAction.Renew);
     [JsonIgnore] public int Released => Contracts.Count(c => c.Chosen == ContractAction.Release);
+    [JsonIgnore] public int Retired => Contracts.Count(c => c.Chosen == ContractAction.Retire);
+    public ImmutableArray<string> Shortages { get; init; } = [];
 }
-public enum ContractAction { Renew, Release }
+public enum ContractAction { Renew, Release, Retire }
 // OfferedWage and Years are the renewal terms, also quoted for a recommended release in case the owner keeps the player.
 public sealed record ContractReview(PersonId PlayerId, string Name, Role Role, int Age, int Ability, long CurrentWage,
     ContractAction Recommended, ContractAction Chosen, long OfferedWage, int Years, string Reason);
@@ -144,7 +156,11 @@ public sealed record Proposal(string Id, long Revision, OwnerCommand Command, st
 }
 
 public sealed record RecruitmentTerms(Allocation Allocation, Player Player, string Seller, long FeeCeiling,
-    long WeeklyWage, int ContractEndWeek, decimal CurrentForwardAbility);
+    long WeeklyWage, int ContractEndWeek, decimal CurrentForwardAbility)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool IsFreeAgent { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public decimal CurrentRoleAbility { get; init; }
+}
 
 // Mutable aggregate is owned only by the application worker. Screens receive separate immutable records.
 public sealed class Club
@@ -169,8 +185,8 @@ public sealed class Club
 
 public sealed class World
 {
-    public int SchemaVersion { get; set; } = 12;
-    public string SimulationVersion { get; set; } = "academy-12";
+    public int SchemaVersion { get; set; } = 24;
+    public string SimulationVersion { get; set; } = "owner-mandates-24";
     public string ContentVersion { get; set; } = "prototype-1";
     public int RandomVersion { get; set; } = 1;
     public long Revision { get; set; }
@@ -185,12 +201,19 @@ public sealed class World
     public List<SeasonSummary> SeasonSummaries { get; set; } = [];
     public List<PlayerDeparture> Departures { get; set; } = [];
     public List<AcademyGraduate> AcademyGraduates { get; set; } = [];
+    public List<FreeAgent> FreeAgents { get; set; } = [];
+    public List<PlayerRetirement> Retirements { get; set; } = [];
+    public List<RetirementNotice> RetirementNotices { get; set; } = [];
+    public List<FreeAgentBid> FreeAgentBids { get; set; } = [];
+    public List<RivalApproach> RivalApproaches { get; set; } = [];
     public Phase Phase { get; set; }
     public CareerStatus Status { get; set; }
     public ClubId OwnedClubId { get; set; }
     public long OwnerCash { get; set; }
     public long OpeningOwnerCash { get; set; }
     public long OwnerInvested { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AcquisitionCounteroffer? AcquisitionOffer { get; set; }
     public long ReserveTarget { get; set; }
     public int? AdministrationWeek { get; set; }
     public bool AllocationChosen { get; set; }
@@ -206,6 +229,10 @@ public sealed class World
     public List<DecisionRecord> History { get; set; } = [];
     public List<Review> Reviews { get; set; } = [];
     public Dictionary<string, ulong> RandomStates { get; set; } = new(StringComparer.Ordinal);
+    public MandateState Mandates { get; set; } = MandateState.Default;
+    public List<MandateChange> MandateHistory { get; set; } = [];
+    public List<SelectionEvidence> MandateSelections { get; set; } = [];
+    public List<MandateApproach> MandateApproaches { get; set; } = [];
     public Dictionary<string, CommitReceipt> Commands { get; set; } = new(StringComparer.Ordinal);
     [System.Text.Json.Serialization.JsonIgnore]
     public Club OwnedClub => Clubs.Single(c => c.Id == OwnedClubId);
@@ -213,10 +240,11 @@ public sealed class World
 
 public static class WorldCodec
 {
-    public static byte[] Encode(World world) => JsonSerializer.SerializeToUtf8Bytes(world);
+    private static readonly JsonSerializerOptions CompactOptions = new() { Converters = { new LedgerEntryConverter() } };
+    public static byte[] Encode(World world) => JsonSerializer.SerializeToUtf8Bytes(world, world.SchemaVersion >= 23 ? CompactOptions : null);
     public static World Decode(byte[] bytes)
     {
-        var world = JsonSerializer.Deserialize<World>(bytes) ?? throw new InvalidDataException("Empty world.");
+        var world = JsonSerializer.Deserialize<World>(bytes, CompactOptions) ?? throw new InvalidDataException("Empty world.");
         var closeLegacySeason = world.SchemaVersion == 1 && world.Status == CareerStatus.PrototypeComplete;
         // Pre-calendar saves keep their stored layout (including cup rounds added during migration) for the
         // current season; the next season is the first on the dated calendar.
@@ -310,6 +338,81 @@ public static class WorldCodec
             WorldFactory.Validate(world, priorHistory: true);
             world.AcademyGraduates = [];
             world.SchemaVersion = 12; world.SimulationVersion = "academy-12";
+        }
+        if (world.SchemaVersion == 12)
+        {
+            WorldFactory.Validate(world, priorAcademy: true);
+            world.FreeAgents = []; world.Retirements = []; world.FreeAgentBids = [];
+            world.SchemaVersion = 13; world.SimulationVersion = "free-agents-13";
+        }
+        if (world.SchemaVersion == 13)
+        {
+            WorldFactory.Validate(world, priorFreeAgents: true);
+            world.RivalApproaches = [];
+            world.SchemaVersion = 14; world.SimulationVersion = "rival-market-14";
+        }
+        if (world.SchemaVersion == 14)
+        {
+            WorldFactory.Validate(world, priorRivalMarket: true);
+            world.RetirementNotices = [];
+            world.SchemaVersion = 15; world.SimulationVersion = "retirement-15";
+            RetirementLifecycle.Announce(world);
+        }
+        if (world.SchemaVersion == 15)
+        {
+            WorldFactory.Validate(world, priorAcademyBalance: true);
+            // Only future uncommitted cohorts change. Preserve every existing person and historical offer.
+            world.SchemaVersion = 16; world.SimulationVersion = "academy-balance-16";
+        }
+        if (world.SchemaVersion == 16)
+        {
+            WorldFactory.Validate(world, priorRecruitmentContention: true);
+            // New target ranking applies only to future approaches; saved offers retain their exact terms.
+            world.SchemaVersion = 17; world.SimulationVersion = "recruitment-contention-17";
+        }
+        if (world.SchemaVersion == 17)
+        {
+            WorldFactory.Validate(world, priorOpeningPopulation: true);
+            // Existing careers keep their opening people and terms; never backfill the new starting population.
+            world.SchemaVersion = 18; world.SimulationVersion = "opening-population-18";
+        }
+        if (world.SchemaVersion == 18)
+        {
+            WorldFactory.Validate(world, priorMinimumSquad: true);
+            // Future need checks include total squad cover; preserve saved people, offers and signed terms.
+            world.SchemaVersion = 19; world.SimulationVersion = "rival-minimum-squad-19";
+        }
+        if (world.SchemaVersion == 19)
+        {
+            WorldFactory.Validate(world, priorOwnerCover: true);
+            // Expanded owner recommendations do not authorize spending or rewrite retained mandates.
+            world.SchemaVersion = 20; world.SimulationVersion = "owner-minimum-squad-20";
+        }
+        if (world.SchemaVersion == 20)
+        {
+            WorldFactory.Validate(world, priorRenewalWages: true);
+            // Only future renewal offers change; all signed terms, history and approved mandates remain intact.
+            world.SchemaVersion = 21; world.SimulationVersion = "renewal-wage-basis-21";
+        }
+        if (world.SchemaVersion == 21)
+        {
+            WorldFactory.Validate(world, priorAcquisition: true);
+            // No past bargaining is invented and completed purchases retain their original price.
+            world.SchemaVersion = 22; world.SimulationVersion = "acquisition-counteroffer-22";
+        }
+        if (world.SchemaVersion == 22)
+        {
+            WorldFactory.Validate(world, priorCompactJournal: true);
+            // Encoding changes, not financial history: retain every entry and all saved gameplay state.
+            world.SchemaVersion = 23; world.SimulationVersion = "compact-journal-23";
+        }
+        if (world.SchemaVersion == 23)
+        {
+            WorldFactory.Validate(world, priorMandates: true);
+            // Prospective defaults only. Original approvals, receipts and forecasts retain their identity.
+            world.Mandates = MandateState.Default;
+            world.MandateHistory = []; world.MandateSelections = []; world.MandateApproaches = [];
+            world.SchemaVersion = 24; world.SimulationVersion = "owner-mandates-24";
         }
         WorldFactory.Validate(world);
         return world;

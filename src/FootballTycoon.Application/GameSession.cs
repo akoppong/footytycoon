@@ -28,6 +28,12 @@ public sealed record GameView(long Revision, int Week, CareerStatus Status, stri
     ImmutableArray<Decision> Decisions, ImmutableArray<string> OpenQuestions, ImmutableArray<CashLine> CashLines,
     ImmutableArray<Obligation> Obligations, ImmutableArray<ClubSummary> Clubs, bool AllocationChosen)
 {
+    public MandateView Mandates { get; init; } = new(MandateState.Default, [], [], [], []);
+    public ImmutableArray<MandateSeasonReport> MandateSeasonReports { get; init; } = [];
+    public RecommendationEvidence? FreeAgentRecommendationEvidence { get; init; }
+    public long AcquisitionAskingPrice { get; init; }
+    public long AcquisitionPrice { get; init; }
+    public AcquisitionCounteroffer? AcquisitionOffer { get; init; }
     public int Division { get; init; }
     public int Season { get; init; } = 1;
     public int SeasonStartWeek => (Season - 1) * Seasons.Weeks;
@@ -51,6 +57,13 @@ public sealed record GameView(long Revision, int Week, CareerStatus Status, stri
     public ImmutableArray<Project> Projects { get; init; } = [];
     public ImmutableArray<PlayerDeparture> Departures { get; init; } = [];
     public ImmutableArray<AcademyGraduate> AcademyGraduates { get; init; } = [];
+    public RecruitmentTerms? FreeAgentRecommendation { get; init; }
+    public bool FreeAgentApproachPending { get; init; }
+    public ImmutableArray<RivalApproach> RivalApproaches { get; init; } = [];
+    public ImmutableArray<RetirementNotice> PendingRetirements { get; init; } = [];
+    public ImmutableArray<string> SquadShortages { get; init; } = [];
+    public ImmutableArray<FreeAgent> FormerPlayersAvailable { get; init; } = [];
+    public ImmutableArray<PlayerRetirement> RetiredFormerPlayers { get; init; } = [];
 }
 
 // All reads, commands, checkpoints and loads share one queue. No engine state escapes to the UI.
@@ -81,6 +94,19 @@ public sealed class GameSession : IAsyncDisposable
     }
 
     public Task<Proposal> PreviewAsync(OwnerCommand command, long revision) => Enqueue(() => Proposals.Preview(world, command, revision));
+    public Task<MandateProposal> PreviewMandatesAsync(ChangeMandates command) => Enqueue(() => MandateCommands.Preview(world, command));
+    public Task<CommitReceipt> CommitMandatesAsync(MandateProposal proposal) => Enqueue(() =>
+    {
+        ArgumentNullException.ThrowIfNull(proposal);
+        ArgumentNullException.ThrowIfNull(proposal.Command);
+        if (proposal.Command.CommandId is { } id && world.Commands.TryGetValue(id, out var previous)) return previous;
+        var candidate = WorldCodec.Clone(world);
+        var result = MandateCommands.Commit(candidate, proposal);
+        SaveCurrent("recovery");
+        Persist(candidate, "commit");
+        world = candidate;
+        return result;
+    });
     public Task<CommitReceipt> CommitAsync(string commandId, long revision, Proposal proposal) => Enqueue(() =>
     {
         if (world.Commands.TryGetValue(commandId, out var previous)) return previous;
@@ -124,6 +150,7 @@ public sealed class GameSession : IAsyncDisposable
     public Task<GameView> QueryAsync() => Enqueue(() =>
     {
         var club = world.OwnedClub;
+        var recommendation = FreeAgents.RecommendWithEvidence(world);
         var forecast = Finance.Forecast(world, club.Id);
         var questions = ImmutableArray.CreateBuilder<string>();
         if (RecruitmentMarket.Available(world)) questions.Add("Back a forward for the run-in or keep the squad? Review Football before the midseason window closes.");
@@ -144,6 +171,12 @@ public sealed class GameSession : IAsyncDisposable
             world.Obligations.Where(o => o.ClubId == club.Id).ToImmutableArray(),
             world.Clubs.Select(c => new ClubSummary(c.Id, c.Name, c.Division, c.Cash)).ToImmutableArray(), world.AllocationChosen)
         {
+            Mandates = OwnerMandates.View(world),
+            MandateSeasonReports = MandateReports.All(world),
+            FreeAgentRecommendationEvidence = recommendation?.Evidence,
+            AcquisitionAskingPrice = Balance.Load().PurchasePrice,
+            AcquisitionPrice = Acquisition.Price(world),
+            AcquisitionOffer = world.AcquisitionOffer,
             Division = club.Division,
             Season = world.Season,
             SeasonOpeningCash = world.SeasonOpeningCash,
@@ -161,7 +194,14 @@ public sealed class GameSession : IAsyncDisposable
             HospitalityLevel = club.HospitalityLevel,
             Projects = world.Projects.Where(p => p.ClubId == club.Id).ToImmutableArray(),
             Departures = world.Departures.Where(p => p.ClubId == club.Id).OrderByDescending(p => p.Week).ThenBy(p => p.Name).ToImmutableArray(),
-            AcademyGraduates = world.AcademyGraduates.Where(g => g.ClubId == club.Id).OrderByDescending(g => g.Week).ToImmutableArray()
+            AcademyGraduates = world.AcademyGraduates.Where(g => g.ClubId == club.Id).OrderByDescending(g => g.Week).ToImmutableArray(),
+            FreeAgentRecommendation = recommendation?.Terms,
+            FreeAgentApproachPending = world.FreeAgentBids.Count > 0,
+            RivalApproaches = world.RivalApproaches.ToImmutableArray(),
+            PendingRetirements = world.RetirementNotices.Where(n => n.ClubId == club.Id && world.Retirements.All(r => r.PlayerId != n.PlayerId)).ToImmutableArray(),
+            SquadShortages = Contracts.Shortages(club.Players),
+            FormerPlayersAvailable = world.FreeAgents.Where(f => world.Departures.Any(d => d.PlayerId == f.Player.Id && d.ClubId == club.Id)).ToImmutableArray(),
+            RetiredFormerPlayers = world.Retirements.Where(r => world.Departures.Any(d => d.PlayerId == r.PlayerId && d.ClubId == club.Id)).ToImmutableArray()
         };
     });
 
