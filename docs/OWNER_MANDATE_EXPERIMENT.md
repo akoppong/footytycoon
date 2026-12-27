@@ -1,5 +1,7 @@
 # E00: owner mandate experiment contract
 
+Status update, 27 December 2026: the mandate behavior is now implemented through E08; see the [results](OWNER_MANDATE_EXPERIMENT_RESULTS.md). E09 player sessions remain pending. The original registration follows unchanged.
+
 Status: design contract; no mandate behavior implemented. Registered 23 October 2026 against gameplay source `57e640dd411ab064210287478cd614e3949e025a`, schema 23, with the planning pack published in `442f3d63161f718d4b2ef936529c7d53c912b758`. This delivers [E00 / issue #34](https://github.com/akoppong/footytycoon/issues/34) under [tracker #33](https://github.com/akoppong/footytycoon/issues/33), the first step of the [ownership-loop task pack](agent-tasks/README.md).
 
 Hypothesis: asking the existing manager to favor credible young players, and asking the existing director to favor a defensible lower-cost free agent, creates observable decisions and understandable readiness/development/cash tradeoffs worth trying again. These are mandates for the existing named leaders, not hires, personality traits or autonomous spending authority.

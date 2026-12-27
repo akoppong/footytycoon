@@ -12,7 +12,7 @@ Start with **E00 and E01**. Finish E00 before any feature code. Do not assign th
 
 ## Task board
 
-All statuses are **Not started**. “Ready” means its brief can be assigned once execution is requested; it does not mean an agent is already working or that later gates have passed.
+Status at 27 December 2026: E00–E08 are implemented; E09 has study materials prepared, with participant sessions pending. The readiness column below records the original plan. “Ready” means its brief can be assigned once execution is requested; it does not mean an agent is already working or that later gates have passed.
 
 | ID | Task | Depends on | Initial readiness | Size |
 |---|---|---|---|---|

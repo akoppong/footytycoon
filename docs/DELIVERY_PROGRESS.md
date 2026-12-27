@@ -4,7 +4,7 @@ Goal: a complete, compelling Football Tycoon game, from consequential ownership 
 
 ## Current evidence and next work
 
-The current packaged executable is artifacts/windows-e718398a/FootballTycoon.exe (schema 23, compact journal storage preserving every transaction, including the existing acquisition counteroffer flow). Validation is recorded below. This remains a three-season development milestone, not the complete game or a production release.
+The current packaged executable is artifacts/windows-e718398a/FootballTycoon.exe (schema 23, compact journal storage preserving every transaction, including the existing acquisition counteroffer flow). Current source is schema 24 and adds [staff mandates](OWNER_MANDATE_UI.md), which this package predates. Validation is recorded below. This remains a three-season development milestone, not the complete game or a production release.
 
 | Required area | Current state / evidence needed to finish |
 |---|---|
